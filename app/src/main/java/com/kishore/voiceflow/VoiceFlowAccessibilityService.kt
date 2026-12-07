@@ -2,8 +2,10 @@ package com.kishore.voiceflow
 
 import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -11,84 +13,106 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import android.webkit.PermissionRequest
-import android.webkit.WebChromeClient
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.Toast
+import java.util.Locale
 
 class VoiceFlowAccessibilityService : AccessibilityService() {
 
     private lateinit var windowManager: WindowManager
     private lateinit var clipboardManager: ClipboardManager
     private var bubbleView: View? = null
-    private var overlayPanel: View? = null
-    private var webView: WebView? = null
+    private var speechRecognizer: SpeechRecognizer? = null
     private var lastFocusedInput: AccessibilityNodeInfo? = null
-    private var isPanelOpen = false
-    private val appUrl = "https://voice-flow-ai-rho.vercel.app/"
-
-    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (!isPanelOpen) return@OnPrimaryClipChangedListener
-        val clip = clipboardManager.primaryClip ?: return@OnPrimaryClipChangedListener
-        if (clip.itemCount > 0) {
-            val text = clip.getItemAt(0).coerceToText(this)?.toString() ?: return@OnPrimaryClipChangedListener
-            if (text.isNotBlank()) {
-                pasteIntoActiveField(text)
-            }
-        }
-    }
+    private var isListening = false
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboardManager.addPrimaryClipChangedListener(clipListener)
+        initSpeechRecognizer()
+    }
+
+    private fun initSpeechRecognizer() {
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
+        speechRecognizer?.destroy()
+        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+            setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    updateBubbleState(listening = true)
+                }
+
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {
+                    updateBubbleState(listening = false)
+                }
+
+                override fun onError(error: Int) {
+                    isListening = false
+                    updateBubbleState(listening = false)
+                }
+
+                override fun onResults(results: Bundle?) {
+                    isListening = false
+                    updateBubbleState(listening = false)
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val spokenText = matches?.firstOrNull()?.trim() ?: ""
+                    if (spokenText.isNotEmpty()) {
+                        pasteIntoActiveField(spokenText)
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!Settings.canDrawOverlays(this)) return
-        val source = event?.source ?: return
 
-        if (event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
-            if (source.isEditable) {
-                lastFocusedInput = source
-                showBubble()
-            } else if (!isPanelOpen) {
-                hideBubble()
-            }
+        val isKeyboardOpen = windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        val focused = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val isTypingActive = (focused != null && focused.isEditable) && isKeyboardOpen
+
+        if (isTypingActive) {
+            lastFocusedInput = focused
+            showBubble()
+        } else if (!isListening) {
+            hideBubble()
         }
     }
 
     override fun onInterrupt() {
-        removeAllViews()
+        stopListening()
+        hideBubble()
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private fun showBubble() {
-        if (bubbleView != null || isPanelOpen) return
+        if (bubbleView != null) return
 
-        val bubble = TextView(this).apply {
-            text = "🎙"
-            textSize = 20f
-            gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
+        val bubble = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#0EA5E9"))
-                setStroke(4, Color.parseColor("#38BDF8"))
+                setColor(Color.parseColor("#8B5CF6"))
+                setStroke(5, Color.parseColor("#C4B5FD"))
             }
         }
 
         val params = WindowManager.LayoutParams(
-            136, 136,
+            116, 116,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
             PixelFormat.TRANSLUCENT
@@ -121,7 +145,7 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
                 MotionEvent.ACTION_UP -> {
                     val moved = Math.abs(event.rawX - touchX) > 15 || Math.abs(event.rawY - touchY) > 15
                     if (!moved) {
-                        openFloatingPanel()
+                        toggleListening()
                     }
                     true
                 }
@@ -133,6 +157,50 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
         windowManager.addView(bubble, params)
     }
 
+    private fun toggleListening() {
+        if (isListening) {
+            stopListening()
+        } else {
+            startListening()
+        }
+    }
+
+    private fun startListening() {
+        if (speechRecognizer == null) initSpeechRecognizer()
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        }
+        try {
+            isListening = true
+            updateBubbleState(listening = true)
+            speechRecognizer?.startListening(intent)
+        } catch (e: Exception) {
+            isListening = false
+            updateBubbleState(listening = false)
+            Toast.makeText(this, "Mic busy or unavailable", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun stopListening() {
+        isListening = false
+        runCatching { speechRecognizer?.stopListening() }
+        updateBubbleState(listening = false)
+    }
+
+    private fun updateBubbleState(listening: Boolean) {
+        Handler(Looper.getMainLooper()).post {
+            bubbleView?.apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(if (listening) "#EF4444" else "#8B5CF6"))
+                    setStroke(5, Color.parseColor(if (listening) "#FCA5A5" else "#C4B5FD"))
+                }
+            }
+        }
+    }
+
     private fun hideBubble() {
         bubbleView?.let {
             runCatching { windowManager.removeView(it) }
@@ -140,96 +208,9 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
         }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun openFloatingPanel() {
-        if (isPanelOpen) return
-        hideBubble()
-        isPanelOpen = true
-
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                cornerRadius = 40f
-                setColor(Color.parseColor("#121212"))
-                setStroke(3, Color.parseColor("#0EA5E9"))
-            }
-            setPadding(16, 16, 16, 16)
-        }
-
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(16, 4, 8, 12)
-        }
-
-        val label = TextView(this).apply {
-            text = "VoiceFlow AI"
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 14f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        val closeBtn = TextView(this).apply {
-            text = "✕"
-            setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 16f
-            setPadding(24, 8, 24, 8)
-            setOnClickListener { closeFloatingPanel() }
-        }
-
-        topBar.addView(label)
-        topBar.addView(closeBtn)
-
-        val wv = WebView(this).apply {
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.mediaPlaybackRequiresUserGesture = false
-            webViewClient = WebViewClient()
-            webChromeClient = object : WebChromeClient() {
-                override fun onPermissionRequest(request: PermissionRequest?) {
-                    request?.grant(request.resources)
-                }
-            }
-            loadUrl(appUrl)
-        }
-
-        val wvParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            680
-        )
-
-        container.addView(topBar)
-        container.addView(wv, wvParams)
-
-        val panelParams = WindowManager.LayoutParams(
-            (resources.displayMetrics.widthPixels * 0.92).toInt(),
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = 140
-        }
-
-        webView = wv
-        overlayPanel = container
-        windowManager.addView(container, panelParams)
-    }
-
-    private fun closeFloatingPanel() {
-        overlayPanel?.let {
-            runCatching { windowManager.removeView(it) }
-        }
-        webView?.destroy()
-        webView = null
-        overlayPanel = null
-        isPanelOpen = false
-    }
-
     private fun pasteIntoActiveField(text: String) {
-        Handler(Looper.getMainLooper()).postDelayed({
-            closeFloatingPanel()
+        Handler(Looper.getMainLooper()).post {
+            clipboardManager.setPrimaryClip(ClipData.newPlainText("VoiceFlow", text))
             val target = lastFocusedInput ?: rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (target != null && target.isEditable) {
                 target.refresh()
@@ -245,17 +226,12 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
                     target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
                 }
             }
-        }, 250)
-    }
-
-    private fun removeAllViews() {
-        hideBubble()
-        closeFloatingPanel()
+        }
     }
 
     override fun onDestroy() {
-        clipboardManager.removePrimaryClipChangedListener(clipListener)
-        removeAllViews()
+        speechRecognizer?.destroy()
+        hideBubble()
         super.onDestroy()
     }
 }
