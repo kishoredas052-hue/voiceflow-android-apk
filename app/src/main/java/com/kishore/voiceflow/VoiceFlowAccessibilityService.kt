@@ -24,7 +24,6 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
-import java.util.Locale
 
 class VoiceFlowAccessibilityService : AccessibilityService() {
 
@@ -33,7 +32,8 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
     private var bubbleView: View? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var lastFocusedInput: AccessibilityNodeInfo? = null
-    private var isListening = false
+    private var isManualRecording = false
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -48,28 +48,33 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
             setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
-                    updateBubbleState(listening = true)
+                    if (isManualRecording) updateBubbleState(listening = true)
                 }
 
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {
-                    updateBubbleState(listening = false)
-                }
+                override fun onEndOfSpeech() {}
 
                 override fun onError(error: Int) {
-                    isListening = false
-                    updateBubbleState(listening = false)
+                    if (isManualRecording) {
+                        restartListeningSession()
+                    } else {
+                        updateBubbleState(listening = false)
+                    }
                 }
 
                 override fun onResults(results: Bundle?) {
-                    isListening = false
-                    updateBubbleState(listening = false)
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val spokenText = matches?.firstOrNull()?.trim() ?: ""
-                    if (spokenText.isNotEmpty()) {
-                        pasteIntoActiveField(spokenText)
+                    val rawText = matches?.firstOrNull()?.trim() ?: ""
+                    if (rawText.isNotEmpty()) {
+                        val cleaned = fixHinglishWords(rawText)
+                        appendIntoActiveField(cleaned)
+                    }
+                    if (isManualRecording) {
+                        restartListeningSession()
+                    } else {
+                        updateBubbleState(listening = false)
                     }
                 }
 
@@ -77,6 +82,30 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
         }
+    }
+
+    private fun fixHinglishWords(input: String): String {
+        var text = input
+        val rules = listOf(
+            Regex("\\b(?<!Google |Phone|Amazon )pay\\b(?! karo| karna| kar| kiya| kr| money| bill|tm)", RegexOption.IGNORE_CASE) to "pe",
+            Regex("\\bhay\\b", RegexOption.IGNORE_CASE) to "hai",
+            Regex("\\bhen\\b", RegexOption.IGNORE_CASE) to "hain",
+            Regex("\\bmay\\b(?! be| I| you| we| he| she| it| they)", RegexOption.IGNORE_CASE) to "mein",
+            Regex("\\bkey\\b(?! board| word| note| pad)", RegexOption.IGNORE_CASE) to "ki",
+            Regex("\\bco\\b", RegexOption.IGNORE_CASE) to "ko",
+            Regex("\\bsay\\b(?! something| that| what| it| yes| no)", RegexOption.IGNORE_CASE) to "se",
+            Regex("\\bparr\\b", RegexOption.IGNORE_CASE) to "par"
+        )
+        for ((pattern, replacement) in rules) {
+            text = text.replace(pattern) { match ->
+                if (match.value.first().isUpperCase()) {
+                    replacement.replaceFirstChar { it.uppercase() }
+                } else {
+                    replacement
+                }
+            }
+        }
+        return text
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -89,13 +118,13 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
         if (isTypingActive) {
             lastFocusedInput = focused
             showBubble()
-        } else if (!isListening) {
+        } else if (!isManualRecording) {
             hideBubble()
         }
     }
 
     override fun onInterrupt() {
-        stopListening()
+        stopManualRecording()
         hideBubble()
     }
 
@@ -158,39 +187,51 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
     }
 
     private fun toggleListening() {
-        if (isListening) {
-            stopListening()
+        if (isManualRecording) {
+            stopManualRecording()
         } else {
-            startListening()
+            startManualRecording()
         }
     }
 
-    private fun startListening() {
+    private fun startManualRecording() {
         if (speechRecognizer == null) initSpeechRecognizer()
+        isManualRecording = true
+        updateBubbleState(listening = true)
+        launchRecognizerIntent()
+    }
+
+    private fun restartListeningSession() {
+        mainHandler.postDelayed({
+            if (isManualRecording) {
+                launchRecognizerIntent()
+            }
+        }, 120)
+    }
+
+    private fun launchRecognizerIntent() {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
         }
         try {
-            isListening = true
-            updateBubbleState(listening = true)
             speechRecognizer?.startListening(intent)
         } catch (e: Exception) {
-            isListening = false
+            isManualRecording = false
             updateBubbleState(listening = false)
             Toast.makeText(this, "Mic busy or unavailable", Toast.LENGTH_SHORT).show()
         }
     }
 
-    private fun stopListening() {
-        isListening = false
+    private fun stopManualRecording() {
+        isManualRecording = false
         runCatching { speechRecognizer?.stopListening() }
         updateBubbleState(listening = false)
     }
 
     private fun updateBubbleState(listening: Boolean) {
-        Handler(Looper.getMainLooper()).post {
+        mainHandler.post {
             bubbleView?.apply {
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.OVAL
@@ -208,28 +249,27 @@ class VoiceFlowAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun pasteIntoActiveField(text: String) {
-        Handler(Looper.getMainLooper()).post {
+    private fun appendIntoActiveField(text: String) {
+        mainHandler.post {
             clipboardManager.setPrimaryClip(ClipData.newPlainText("VoiceFlow", text))
             val target = lastFocusedInput ?: rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             if (target != null && target.isEditable) {
                 target.refresh()
-                val pasted = target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                if (!pasted) {
-                    val existing = target.text?.toString() ?: ""
-                    val args = Bundle().apply {
-                        putCharSequence(
-                            AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                            if (existing.isEmpty()) text else "$existing $text"
-                        )
-                    }
-                    target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                val existing = target.text?.toString() ?: ""
+                val updated = if (existing.isEmpty()) text else "$existing $text"
+                val args = Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, updated)
+                }
+                val setSuccess = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                if (!setSuccess) {
+                    target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
                 }
             }
         }
     }
 
     override fun onDestroy() {
+        isManualRecording = false
         speechRecognizer?.destroy()
         hideBubble()
         super.onDestroy()
