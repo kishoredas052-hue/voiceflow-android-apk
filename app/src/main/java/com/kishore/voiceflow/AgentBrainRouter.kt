@@ -130,6 +130,16 @@ class AgentBrainRouter(private val context: Context) {
             offlineLlm?.close()
             offlineLlm = null
         }
+    }    suspend fun askAgent(prompt: String): String {
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val res = routeQuery(prompt)
+                res.optString("voice_reply", "Samajh nahi aaya")
+            } catch (e: Exception) {
+                "Server se connect nahi ho paya"
+            }
+        }
     }
+    
 }
 
