@@ -1,4 +1,0 @@
-<resources>
-    <string name="app_name">VoiceFlow AI</string>
-    <string name="service_desc">Detects active typing boxes to show the VoiceFlow floating mic bubble and auto-pastes transcribed text.</string>
-</resources>
