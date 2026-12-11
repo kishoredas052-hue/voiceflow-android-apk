@@ -1,40 +1,71 @@
 package com.kishore.voiceflow
 
 import android.app.*
+import android.content.Context
 import android.content.Intent
-import android.os.Build
-import android.os.Bundle
-import android.os.Handler
-import android.os.IBinder
-import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
+import android.media.AudioManager
+import android.os.*
+import android.speech.*
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
 import java.util.Locale
 
-class VoiceAgentService : Service(), TextToSpeech.OnInitListener {
+class VoiceAgentService : Service() {
 
-    private lateinit var router: AgentBrainRouter
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private val handler = Handler(Looper.getMainLooper())
+    private lateinit var router: AgentBrainRouter
+    private var isRunning = false
+    private var isSpeaking = false
+    private var isListening = false
 
-    // Apna wake word yahan badal sakte hain (lowercase mein)
-    private var wakeWord = "nova"
-    private var isAwaitingCommand = false
+    private var savedNotifVol = -1
+    private var savedSystemVol = -1
+
+    companion object {
+        const val ACTION_LOG = "com.kishore.voiceflow.ACTION_LOG"
+        const val EXTRA_TEXT = "extra_text"
+    }
 
     override fun onCreate() {
         super.onCreate()
         router = AgentBrainRouter(this)
-        tts = TextToSpeech(this, this)
         startForegroundNotification()
-        initSpeechRecognizer()
-        startListeningLoop()
-        startBackgroundAlertChecker()
+
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = Locale("hi", "IN")
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        isSpeaking = true
+                    }
+                    override fun onDone(utteranceId: String?) {
+                        serviceScope.launch {
+                            isSpeaking = false
+                            delay(600L)
+                            startListening()
+                        }
+                    }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        isSpeaking = false
+                        scheduleRestart(1000L)
+                    }
+                })
+            }
+        }
+        setupSpeechRecognizer()
+    }
+
+    private fun broadcastLog(message: String) {
+        val intent = Intent(ACTION_LOG).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_TEXT, message)
+        }
+        sendBroadcast(intent)
     }
 
     private fun startForegroundNotification() {
@@ -42,127 +73,197 @@ class VoiceAgentService : Service(), TextToSpeech.OnInitListener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 channelId,
-                "VoiceFlow Agent Active",
+                "VoiceFlow Agent",
                 NotificationManager.IMPORTANCE_LOW
-            )
+            ).apply {
+                setSound(null, null)
+                enableVibration(false)
+            }
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
         val notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("VoiceFlow Active")
-            .setContentText("Say '$wakeWord' to give a command")
+            .setContentText("Say 'Nova' to command")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setSilent(true)
             .build()
-
         startForeground(101, notification)
     }
 
-    private fun initSpeechRecognizer() {
+    private fun setupSpeechRecognizer() {
+        speechRecognizer?.destroy()
         speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
         speechRecognizer?.setRecognitionListener(object : RecognitionListener {
-            override fun onResults(results: Bundle?) {
-                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val spoken = matches?.firstOrNull()?.lowercase(Locale.getDefault()) ?: ""
-                handleSpokenText(spoken)
-                restartListening(300)
+            override fun onReadyForSpeech(params: Bundle?) {
+                isListening = true
+                // Mic start beep nikalne ke 250ms baad volume wapas restore karein
+                serviceScope.launch {
+                    delay(250L)
+                    unmuteBeep()
+                }
             }
-
-            override fun onError(error: Int) {
-                restartListening(600)
-            }
-
-            override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
+            override fun onEndOfSpeech() {
+                isListening = false
+                muteBeep()
+            }
             override fun onPartialResults(partialResults: Bundle?) {}
             override fun onEvent(eventType: Int, params: Bundle?) {}
+
+            override fun onError(error: Int) {
+                isListening = false
+                muteBeep()
+                serviceScope.launch {
+                    delay(300L)
+                    unmuteBeep()
+                }
+                // Lamba gap taaki baar-baar restart loop na bane
+                val waitTime = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 3000L else 2200L
+                scheduleRestart(waitTime)
+            }
+
+            override fun onResults(results: Bundle?) {
+                isListening = false
+                serviceScope.launch {
+                    delay(250L)
+                    unmuteBeep()
+                }
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val spokenText = matches?.firstOrNull() ?: ""
+                if (spokenText.isNotBlank()) {
+                    broadcastLog("आप: $spokenText")
+                    handleCommand(spokenText)
+                } else {
+                    scheduleRestart(1500L)
+                }
+            }
         })
     }
 
-    private fun startListeningLoop() {
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
-        }
+    private fun muteBeep() {
         try {
-            speechRecognizer?.startListening(intent)
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (savedNotifVol == -1) {
+                savedNotifVol = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
+            }
+            if (savedSystemVol == -1) {
+                savedSystemVol = am.getStreamVolume(AudioManager.STREAM_SYSTEM)
+            }
+            am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
+            am.setStreamVolume(AudioManager.STREAM_SYSTEM, 0, 0)
         } catch (_: Exception) {}
     }
 
-    private fun restartListening(delayMs: Long) {
-        handler.postDelayed({ startListeningLoop() }, delayMs)
-    }
-
-    private fun handleSpokenText(spoken: String) {
-        if (spoken.isBlank()) return
-
-        if (spoken.contains(wakeWord)) {
-            val commandPart = spoken.substringAfter(wakeWord).trim()
-            if (commandPart.isNotEmpty()) {
-                executeCommand(commandPart)
-            } else {
-                isAwaitingCommand = true
-                speak("Haan Kishore, boliye.")
+    private fun unmuteBeep() {
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            if (savedNotifVol >= 0) {
+                am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, savedNotifVol, 0)
+                savedNotifVol = -1
             }
-        } else if (isAwaitingCommand) {
-            isAwaitingCommand = false
-            executeCommand(spoken)
-        }
+            if (savedSystemVol >= 0) {
+                am.setStreamVolume(AudioManager.STREAM_SYSTEM, savedSystemVol, 0)
+                savedSystemVol = -1
+            }
+        } catch (_: Exception) {}
     }
 
-    private fun executeCommand(command: String) {
+    private fun scheduleRestart(delayMs: Long) {
+        if (!isRunning || isSpeaking) return
         serviceScope.launch {
-            val result = router.processCommand(command)
-            val action = result.optString("action")
-            val params = result.optJSONObject("params")
-            val reply = result.optString("voice_reply", "Done.")
-
-            if (action == "auto_type" && params != null) {
-                val text = params.optString("text", "")
-                val autoSend = params.optBoolean("auto_send", false)
-                val intent = Intent("com.kishore.voiceflow.ACTION_AUTO_TYPE").apply {
-                    setPackage(packageName)
-                    putExtra("TEXT_PAYLOAD", text)
-                    putExtra("AUTO_SEND", autoSend)
-                }
-                sendBroadcast(intent)
-            }
-            speak(reply)
+            delay(delayMs)
+            startListening()
         }
     }
 
-    private fun startBackgroundAlertChecker() {
-        serviceScope.launch(Dispatchers.IO) {
-            while (isActive) {
-                delay(300_000L) // Har 5 minute mein stock alerts aur RAM check
-                router.releaseOfflineModelIfIdle()
-                val alerts = router.checkPendingAlerts()
-                for (msg in alerts) {
-                    withContext(Dispatchers.Main) { speak(msg) }
-                }
-            }
+    private fun startListening() {
+        if (!isRunning || isSpeaking || isListening) return
+        muteBeep()
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+            // 5 second tak khamoshi par bhi mic baar-baar band nahi hoga
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L)
+        }
+        try {
+            speechRecognizer?.startListening(intent)
+        } catch (_: Exception) {
+            unmuteBeep()
+            scheduleRestart(2500L)
         }
     }
 
-    private fun speak(text: String) {
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "vf_tts")
+    private fun handleCommand(text: String) {
+        val lower = text.lowercase()
+        if (!lower.contains("nova") && !lower.contains("नोवा")) {
+            scheduleRestart(1200L)
+            return
+        }
+
+        val cleanQuery = text.replace(Regex("(?i)nova|नोवा"), "").trim()
+        if (cleanQuery.isBlank()) {
+            speakAndResume("हाँ किशोर बोलिए")
+            return
+        }
+
+        if (cleanQuery.startsWith("type ", ignoreCase = true) || cleanQuery.startsWith("टाइप ")) {
+            val textToType = cleanQuery.replace(Regex("(?i)^type |^टाइप "), "").trim()
+            val typed = AutoTypeAccessibilityService.instance?.typeTextIntoFocusedField(textToType) ?: false
+            val status = if (typed) "टाइप कर दिया: $textToType" else "कोई टेक्स्ट बॉक्स खुला नहीं है"
+            broadcastLog("Nova: $status")
+            speakAndResume(status)
+            return
+        }
+
+        broadcastLog("Nova सोच रहा है...")
+        serviceScope.launch {
+            val reply = router.askAgent(cleanQuery)
+            broadcastLog("Nova: $reply")
+            speakAndResume(reply)
+        }
     }
 
-    override fun onInit(status: Int) {
-        if (status == TextToSpeech.SUCCESS) {
-            tts?.language = Locale("hi", "IN")
+    private fun speakAndResume(reply: String) {
+        isSpeaking = true
+        isListening = false
+        speechRecognizer?.cancel()
+        unmuteBeep()
+        val params = Bundle().apply {
+            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "utt_id")
         }
+        tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, params, "utt_id")
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "STOP_AGENT") {
+            isRunning = false
+            isListening = false
+            unmuteBeep()
+            speechRecognizer?.destroy()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!isRunning) {
+            isRunning = true
+            broadcastLog("VoiceFlow चालू है। 'Nova' बोलकर कमांड दें...")
+            startListening()
+        }
+        return START_STICKY
     }
 
     override fun onDestroy() {
-        super.onDestroy()
-        serviceScope.cancel()
+        isRunning = false
+        isListening = false
+        unmuteBeep()
         speechRecognizer?.destroy()
         tts?.shutdown()
+        serviceScope.cancel()
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 }
-
