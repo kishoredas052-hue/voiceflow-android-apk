@@ -195,37 +195,7 @@ class VoiceAgentService : Service() {
             scheduleRestart(2500L)
         }
     }
-
-    private fun handleCommand(text: String) {
-        val lower = text.lowercase()
-        if (!lower.contains("nova") && !lower.contains("नोवा")) {
-            scheduleRestart(1200L)
-            return
-        }
-
-        val cleanQuery = text.replace(Regex("(?i)nova|नोवा"), "").trim()
-        if (cleanQuery.isBlank()) {
-            speakAndResume("हाँ किशोर बोलिए")
-            return
-        }
-
-        if (cleanQuery.startsWith("type ", ignoreCase = true) || cleanQuery.startsWith("टाइप ")) {
-            val textToType = cleanQuery.replace(Regex("(?i)^type |^टाइप "), "").trim()
-            val typed = AutoTypeAccessibilityService.instance?.typeTextIntoFocusedField(textToType) ?: false
-            val status = if (typed) "टाइप कर दिया: $textToType" else "कोई टेक्स्ट बॉक्स खुला नहीं है"
-            broadcastLog("Nova: $status")
-            speakAndResume(status)
-            return
-        }
-
-        broadcastLog("Nova सोच रहा है...")
-        serviceScope.launch {
-            val reply = router.askAgent(cleanQuery)
-            broadcastLog("Nova: $reply")
-            speakAndResume(reply)
-        }
-    }
-
+    
     private fun speakAndResume(reply: String) {
         isSpeaking = true
         isListening = false
@@ -254,7 +224,47 @@ class VoiceAgentService : Service() {
         }
         return START_STICKY
     }
+    private fun handleCommand(text: String) {
+        val lower = text.lowercase()
+        if (!lower.contains("nova") && !lower.contains("नोवा")) {
+            scheduleRestart(1200L)
+            return
+        }
 
+        val cleanQuery = text.replace(Regex("(?i)nova|नोवा"), "").trim()
+        if (cleanQuery.isBlank()) {
+            speakAndResume("हाँ किशोर बोलिए")
+            return
+        }
+
+        val isSendCmd = cleanQuery.matches(Regex("(?i)^(send|bhejo|भेजो)\\s+.*"))
+        val isTypeCmd = cleanQuery.matches(Regex("(?i)^(type|likho|लिखो)\\s+.*"))
+
+        if (isSendCmd || isTypeCmd) {
+            val textToType = cleanQuery.replace(Regex("(?i)^(send|bhejo|भेजो|type|likho|लिखो)\\s+"), "").trim()
+            val success = AutoTypeAccessibilityService.instance?.typeTextIntoFocusedField(
+                text = textToType,
+                autoSend = isSendCmd
+            ) ?: false
+
+            val status = when {
+                success && isSendCmd -> "भेज दिया: $textToType"
+                success -> "टाइप कर दिया: $textToType"
+                else -> "कोई टेक्स्ट बॉक्स नहीं मिला, पहले Accessibility चेक करें"
+            }
+            broadcastLog("Nova: $status")
+            speakAndResume(status)
+            return
+        }
+
+        broadcastLog("Nova सोच रहा है...")
+        serviceScope.launch {
+            val reply = router.askAgent(cleanQuery)
+            broadcastLog("Nova: $reply")
+            speakAndResume(reply)
+        }
+    }
+    
     override fun onDestroy() {
         isRunning = false
         isListening = false
