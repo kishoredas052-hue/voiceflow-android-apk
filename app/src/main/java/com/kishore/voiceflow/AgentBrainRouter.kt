@@ -16,9 +16,7 @@ import java.util.concurrent.TimeUnit
 
 class AgentBrainRouter(private val context: Context) {
 
-    // Apne Render backend ka live URL yahan rakhein
     private val renderBaseUrl = "https://personal-voice-agent-backend-1.onrender.com"
-    
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(45, TimeUnit.SECONDS)
@@ -35,46 +33,49 @@ class AgentBrainRouter(private val context: Context) {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
-        suspend fun askAgent(prompt: String): String = withContext(Dispatchers.IO) {
+    suspend fun askAgent(prompt: String): String = withContext(Dispatchers.IO) {
         if (!isOnline()) {
             return@withContext askOfflineModel(prompt)
         }
 
-        try {
-            val payload = JSONObject().apply {
-                put("query", prompt)
-                put("message", prompt)
-                put("prompt", prompt)
-                put("user", "Kishore")
-            }.toString()
+        val endpoints = listOf("/ask", "/chat", "/query", "/process", "/api/chat", "")
+        val payload = JSONObject().apply {
+            put("query", prompt)
+            put("message", prompt)
+            put("prompt", prompt)
+            put("text", prompt)
+            put("user", "Kishore")
+        }.toString()
 
-            val body = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
-            val request = Request.Builder()
-                .url("$renderBaseUrl/ask")
-                .post(body)
-                .build()
+        val body = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
 
-            httpClient.newCall(request).execute().use { resp ->
-                val raw = resp.body?.string() ?: ""
-                if (resp.isSuccessful && raw.isNotBlank()) {
-                    return@withContext try {
-                        val json = JSONObject(raw)
-                        json.optString(
-                            "voice_reply",
-                            json.optString("reply", json.optString("response", raw))
-                        )
-                    } catch (_: Exception) {
-                        raw
+        for (path in endpoints) {
+            try {
+                val request = Request.Builder()
+                    .url("$renderBaseUrl$path")
+                    .post(body)
+                    .build()
+
+                httpClient.newCall(request).execute().use { resp ->
+                    val raw = resp.body?.string() ?: ""
+                    if (resp.isSuccessful && raw.isNotBlank()) {
+                        return@withContext try {
+                            val json = JSONObject(raw)
+                            json.optString(
+                                "voice_reply",
+                                json.optString("reply", json.optString("response", json.optString("answer", raw)))
+                            )
+                        } catch (_: Exception) {
+                            raw
+                        }
                     }
-                } else {
-                    return@withContext "Render server error: HTTP ${resp.code}"
                 }
+            } catch (e: Exception) {
+                return@withContext "Server connect error: ${e.message}"
             }
-        } catch (e: Exception) {
-            return@withContext "Server connect error: ${e.javaClass.simpleName} - ${e.message}"
         }
-        }
-        
+        return@withContext "Render server par koi matching endpoint nahi mila (404). Apne backend repo ka main.py check karein."
+    }
 
     private fun askOfflineModel(prompt: String): String {
         val modelFile = File("/storage/emulated/0/Download/gemma-3-1b-it-int4.task")
