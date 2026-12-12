@@ -218,7 +218,7 @@ class VoiceAgentService : Service() {
         voskService?.shutdown()
         voskService = null
 
-        broadcastLog("Nova sun raha hai... (ab apni poori command bolein)")
+        broadcastLog("Nova sun raha hai... (ab apni poori command ya sawal bolein)")
         startCommandListening()
     }
 
@@ -275,13 +275,78 @@ class VoiceAgentService : Service() {
         }
     }
 
+    // Kisi bhi installed app ko naam se kholne ke liye
+    private fun openAppByName(rawName: String): Boolean {
+        val target = rawName.lowercase().trim()
+        val pm = packageManager
+
+        // Common apps ke direct package names
+        val knownPackages = mapOf(
+            "whatsapp" to "com.whatsapp",
+            "व्हाट्सएप" to "com.whatsapp",
+            "youtube" to "com.google.android.youtube",
+            "यूट्यूब" to "com.google.android.youtube",
+            "chrome" to "com.android.chrome",
+            "क्रोम" to "com.android.chrome",
+            "gmail" to "com.google.android.gm",
+            "जीमेल" to "com.google.android.gm",
+            "groww" to "com.nextbillion.groww",
+            "ग्रो" to "com.nextbillion.groww",
+            "settings" to "com.android.settings",
+            "सेटिंग्स" to "com.android.settings",
+            "camera" to "com.oplus.camera",
+            "कैमरा" to "com.oplus.camera"
+        )
+
+        for ((key, pkg) in knownPackages) {
+            if (target.contains(key)) {
+                val launchIntent = pm.getLaunchIntentForPackage(pkg)
+                if (launchIntent != null) {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(launchIntent)
+                    return true
+                }
+            }
+        }
+
+        // Baaki sabhi installed apps ke label se match karein
+        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val apps = pm.queryIntentActivities(mainIntent, 0)
+        for (info in apps) {
+            val label = info.loadLabel(pm).toString().lowercase()
+            if (label.contains(target) || target.contains(label)) {
+                val launchIntent = pm.getLaunchIntentForPackage(info.activityInfo.packageName)
+                if (launchIntent != null) {
+                    launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(launchIntent)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private fun handleCommand(cleanQuery: String) {
         if (cleanQuery.isBlank()) {
             speakAndResume("हाँ किशोर बोलिए", askFollowUp = true)
             return
         }
 
-        // Direct voice auto-type / send commands
+        // 1. Direct App Open command (e.g. "open whatsapp" / "whatsapp kholo")
+        val openMatch = Regex("(?i)^(?:open|launch|start)\\s+(.+)$|^(.+?)\\s+(?:kholo|kholein|खोलो|ओपन करो|open karo)$")
+            .find(cleanQuery)
+        if (openMatch != null) {
+            val appName = (openMatch.groupValues[1].ifBlank { openMatch.groupValues[2] }).trim()
+            val opened = openAppByName(appName)
+            val msg = if (opened) "ठीक है किशोर, $appName खोल दिया है।" else "$appName ऐप फ़ोन में नहीं मिला।"
+            broadcastLog("Nova: $msg")
+            speakAndResume(msg, askFollowUp = false)
+            return
+        }
+
+        // 2. Direct voice auto-type / send commands
         val isSendCmd = cleanQuery.matches(Regex("(?i)^(send|bhejo|भेजो)\\s+.*"))
         val isTypeCmd = cleanQuery.matches(Regex("(?i)^(type|likho|लिखो)\\s+.*"))
 
@@ -302,7 +367,7 @@ class VoiceAgentService : Service() {
             return
         }
 
-        // Agar pichle turn mein Nova ne sawal pucha tha to uska context saath bhejein
+        // 3. Koi bhi sawal ya command Render AI backend ko bhejein
         val finalPrompt = if (lastAgentQuestion.isNotBlank()) {
             "Previous assistant question: '$lastAgentQuestion'. User's answer: '$cleanQuery'"
         } else {
@@ -313,7 +378,17 @@ class VoiceAgentService : Service() {
         serviceScope.launch {
             val response = router.askAgent(finalPrompt)
 
-            // Agar backend ne auto_type ya whatsapp message action bheja hai to screen par type/send karein
+            // Agar backend ne open_app / whatsapp action bheja hai
+            if (response.action.contains("open", ignoreCase = true) ||
+                response.action.contains("whatsapp", ignoreCase = true)
+            ) {
+                val targetApp = response.textToType.ifBlank {
+                    if (response.action.contains("whatsapp", ignoreCase = true)) "whatsapp" else cleanQuery
+                }
+                openAppByName(targetApp)
+            }
+
+            // Agar backend ne auto_type ya message bheja hai
             if (response.textToType.isNotBlank() &&
                 (response.action.contains("type", ignoreCase = true) ||
                  response.action.contains("whatsapp", ignoreCase = true) ||
