@@ -35,6 +35,8 @@ class VoiceAgentService : Service() {
     private var isRunning = false
     private var isSpeaking = false
     private var isListeningCommand = false
+    private var expectFollowUp = false
+    private var lastAgentQuestion = ""
 
     companion object {
         const val ACTION_LOG = "com.kishore.voiceflow.ACTION_LOG"
@@ -56,13 +58,21 @@ class VoiceAgentService : Service() {
                     override fun onDone(utteranceId: String?) {
                         serviceScope.launch {
                             isSpeaking = false
-                            delay(300L)
-                            resumeWakeWordListening()
+                            delay(350L)
+                            if (expectFollowUp && isRunning) {
+                                expectFollowUp = false
+                                isListeningCommand = true
+                                broadcastLog("Nova जवाब सुन रहा है...")
+                                startCommandListening()
+                            } else {
+                                resumeWakeWordListening()
+                            }
                         }
                     }
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         isSpeaking = false
+                        expectFollowUp = false
                         resumeWakeWordListening()
                     }
                 })
@@ -101,7 +111,6 @@ class VoiceAgentService : Service() {
         startForeground(101, notification)
     }
 
-    // 1. Vosk Wake-Word Engine (Bina beep, bina mic restart ke lagatar sunega)
     private fun initVoskWakeWord() {
         serviceScope.launch(Dispatchers.IO) {
             try {
@@ -140,7 +149,6 @@ class VoiceAgentService : Service() {
         ZipInputStream(tempZip.inputStream()).use { zis ->
             var entry = zis.nextEntry
             while (entry != null) {
-                // Top-level folder name strip karke seedha targetDir mein extract karein
                 val relativeName = entry.name.substringAfter("/")
                 if (relativeName.isNotEmpty()) {
                     val outFile = File(targetDir, relativeName)
@@ -170,7 +178,6 @@ class VoiceAgentService : Service() {
             voskService?.stop()
             voskService?.shutdown()
 
-            // Sirf "nova" aur common words par focus rakhega taaki fast aur accurate rahe
             val rec = Recognizer(voskModel, 16000.0f, "[\"nova\", \"noah\", \"november\", \"[unk]\"]")
             voskService = SpeechService(rec, 16000.0f)
             voskService?.startListening(object : VoskListener {
@@ -205,8 +212,8 @@ class VoiceAgentService : Service() {
     private fun onWakeWordDetected() {
         if (isListeningCommand) return
         isListeningCommand = true
+        lastAgentQuestion = ""
 
-        // Vosk ko pause karke ab poora command sunne ke liye SpeechRecognizer chalu karein
         voskService?.stop()
         voskService?.shutdown()
         voskService = null
@@ -217,12 +224,12 @@ class VoiceAgentService : Service() {
 
     private fun resumeWakeWordListening() {
         isListeningCommand = false
+        lastAgentQuestion = ""
         if (isRunning && !isSpeaking) {
             startVoskListening()
         }
     }
 
-    // 2. Wake-word milne ke baad hi poora Hindi/English command sunne ke liye
     private fun setupCommandRecognizer() {
         commandRecognizer?.destroy()
         commandRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
@@ -270,10 +277,11 @@ class VoiceAgentService : Service() {
 
     private fun handleCommand(cleanQuery: String) {
         if (cleanQuery.isBlank()) {
-            speakAndResume("हाँ किशोर बोलिए")
+            speakAndResume("हाँ किशोर बोलिए", askFollowUp = true)
             return
         }
 
+        // Direct voice auto-type / send commands
         val isSendCmd = cleanQuery.matches(Regex("(?i)^(send|bhejo|भेजो)\\s+.*"))
         val isTypeCmd = cleanQuery.matches(Regex("(?i)^(type|likho|लिखो)\\s+.*"))
 
@@ -290,20 +298,58 @@ class VoiceAgentService : Service() {
                 else -> "कोई टेक्स्ट बॉक्स नहीं मिला, पहले Accessibility चेक करें"
             }
             broadcastLog("Nova: $status")
-            speakAndResume(status)
+            speakAndResume(status, askFollowUp = false)
             return
+        }
+
+        // Agar pichle turn mein Nova ne sawal pucha tha to uska context saath bhejein
+        val finalPrompt = if (lastAgentQuestion.isNotBlank()) {
+            "Previous assistant question: '$lastAgentQuestion'. User's answer: '$cleanQuery'"
+        } else {
+            cleanQuery
         }
 
         broadcastLog("Nova सोच रहा है...")
         serviceScope.launch {
-            val reply = router.askAgent(cleanQuery)
-            broadcastLog("Nova: $reply")
-            speakAndResume(reply)
+            val response = router.askAgent(finalPrompt)
+
+            // Agar backend ne auto_type ya whatsapp message action bheja hai to screen par type/send karein
+            if (response.textToType.isNotBlank() &&
+                (response.action.contains("type", ignoreCase = true) ||
+                 response.action.contains("whatsapp", ignoreCase = true) ||
+                 response.action.contains("message", ignoreCase = true))
+            ) {
+                AutoTypeAccessibilityService.instance?.typeTextIntoFocusedField(
+                    text = response.textToType,
+                    autoSend = response.autoSend
+                )
+            }
+
+            val shouldFollowUp = isQuestionReply(response.voiceReply)
+            lastAgentQuestion = if (shouldFollowUp) response.voiceReply else ""
+
+            broadcastLog("Nova: ${response.voiceReply}")
+            speakAndResume(response.voiceReply, askFollowUp = shouldFollowUp)
         }
     }
 
-    private fun speakAndResume(reply: String) {
+    private fun isQuestionReply(reply: String): Boolean {
+        val lower = reply.lowercase()
+        return reply.contains("?") ||
+            lower.contains("क्या ") ||
+            lower.contains("कौन ") ||
+            lower.contains("कहाँ ") ||
+            lower.contains("कब ") ||
+            lower.contains("बताइए") ||
+            lower.contains("बोलिए") ||
+            lower.contains("what ") ||
+            lower.contains("which ") ||
+            lower.contains("who ")
+    }
+
+    private fun speakAndResume(reply: String, askFollowUp: Boolean = false) {
         isSpeaking = true
+        expectFollowUp = askFollowUp
         val params = Bundle().apply {
             putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "utt_id")
         }
@@ -314,6 +360,7 @@ class VoiceAgentService : Service() {
         if (intent?.action == "STOP_AGENT") {
             isRunning = false
             isListeningCommand = false
+            expectFollowUp = false
             voskService?.stop()
             voskService?.shutdown()
             commandRecognizer?.destroy()
