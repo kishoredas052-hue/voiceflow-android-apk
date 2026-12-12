@@ -25,16 +25,29 @@ class AutoTypeAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    fun typeTextIntoFocusedField(text: String): Boolean {
+    fun typeTextIntoFocusedField(text: String, autoSend: Boolean = false): Boolean {
         val rootNode = rootInActiveWindow ?: return false
         val focusedNode = rootNode.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: findFirstEditableNode(rootNode)
             ?: return false
 
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        val existingText = focusedNode.text?.toString() ?: ""
+        val hintText = focusedNode.hintText?.toString() ?: ""
+        val finalText = if (existingText.isNotBlank() && existingText != hintText) {
+            "$existingText $text"
+        } else {
+            text
         }
-        return focusedNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+        val args = Bundle().apply {
+            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, finalText)
+        }
+        val typed = focusedNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+
+        if (typed && autoSend) {
+            clickSendButton(rootNode)
+        }
+        return typed
     }
 
     private fun findFirstEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
@@ -45,5 +58,25 @@ class AutoTypeAccessibilityService : AccessibilityService() {
             if (found != null) return found
         }
         return null
+    }
+
+    private fun clickSendButton(rootNode: AccessibilityNodeInfo): Boolean {
+        val sendKeywords = listOf("Send", "भेजें", "Post", "Submit")
+        for (keyword in sendKeywords) {
+            val nodes = rootNode.findAccessibilityNodeInfosByText(keyword)
+            for (node in nodes) {
+                if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return true
+                }
+                var parent = node.parent
+                while (parent != null) {
+                    if (parent.isClickable && parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        return true
+                    }
+                    parent = parent.parent
+                }
+            }
+        }
+        return false
     }
 }
