@@ -1,29 +1,40 @@
 package com.kishore.voiceflow
 
+import android.Manifest
 import android.app.*
-import android.content.Context
 import android.content.Intent
-import android.media.AudioManager
+import android.content.pm.PackageManager
 import android.os.*
 import android.speech.*
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.*
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.RecognitionListener as VoskListener
+import org.vosk.android.SpeechService
+import java.io.File
+import java.io.FileOutputStream
+import java.net.URL
 import java.util.Locale
+import java.util.zip.ZipInputStream
 
 class VoiceAgentService : Service() {
 
-    private var speechRecognizer: SpeechRecognizer? = null
+    private var voskModel: Model? = null
+    private var voskService: SpeechService? = null
+    private var commandRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
+
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     private lateinit var router: AgentBrainRouter
+
     private var isRunning = false
     private var isSpeaking = false
-    private var isListening = false
-
-    private var savedNotifVol = -1
-    private var savedSystemVol = -1
+    private var isListeningCommand = false
 
     companion object {
         const val ACTION_LOG = "com.kishore.voiceflow.ACTION_LOG"
@@ -45,19 +56,19 @@ class VoiceAgentService : Service() {
                     override fun onDone(utteranceId: String?) {
                         serviceScope.launch {
                             isSpeaking = false
-                            delay(600L)
-                            startListening()
+                            delay(300L)
+                            resumeWakeWordListening()
                         }
                     }
                     @Deprecated("Deprecated in Java")
                     override fun onError(utteranceId: String?) {
                         isSpeaking = false
-                        scheduleRestart(1000L)
+                        resumeWakeWordListening()
                     }
                 })
             }
         }
-        setupSpeechRecognizer()
+        setupCommandRecognizer()
     }
 
     private fun broadcastLog(message: String) {
@@ -82,156 +93,182 @@ class VoiceAgentService : Service() {
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
         val notification = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("VoiceFlow Active")
-            .setContentText("Say 'Nova' to command")
+            .setContentTitle("VoiceFlow Active (Vosk)")
+            .setContentText("Say 'Nova' anytime — zero beep")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setSilent(true)
             .build()
         startForeground(101, notification)
     }
 
-    private fun setupSpeechRecognizer() {
-        speechRecognizer?.destroy()
-        speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
-        speechRecognizer?.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {
-                isListening = true
-                // Mic start beep nikalne ke 250ms baad volume wapas restore karein
-                serviceScope.launch {
-                    delay(250L)
-                    unmuteBeep()
+    // 1. Vosk Wake-Word Engine (Bina beep, bina mic restart ke lagatar sunega)
+    private fun initVoskWakeWord() {
+        serviceScope.launch(Dispatchers.IO) {
+            try {
+                val modelDir = File(filesDir, "vosk-model-en-in")
+                if (!modelDir.exists() || modelDir.listFiles().isNullOrEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        broadcastLog("Vosk wake-word model download ho raha hai (~36 MB, sirf ek baar)...")
+                    }
+                    downloadAndUnzipModel(
+                        "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip",
+                        modelDir
+                    )
+                }
+
+                voskModel = Model(modelDir.absolutePath)
+                withContext(Dispatchers.Main) {
+                    broadcastLog("Vosk taiyar hai! Ab bina beep ke 'Nova' bolein...")
+                    startVoskListening()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    broadcastLog("Vosk setup error: ${e.message}")
                 }
             }
+        }
+    }
+
+    private fun downloadAndUnzipModel(zipUrl: String, targetDir: File) {
+        val tempZip = File(cacheDir, "vosk_model.zip")
+        URL(zipUrl).openStream().use { input ->
+            FileOutputStream(tempZip).use { output ->
+                input.copyTo(output)
+            }
+        }
+        targetDir.mkdirs()
+        ZipInputStream(tempZip.inputStream()).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                // Top-level folder name strip karke seedha targetDir mein extract karein
+                val relativeName = entry.name.substringAfter("/")
+                if (relativeName.isNotEmpty()) {
+                    val outFile = File(targetDir, relativeName)
+                    if (entry.isDirectory) {
+                        outFile.mkdirs()
+                    } else {
+                        outFile.parentFile?.mkdirs()
+                        FileOutputStream(outFile).use { fos ->
+                            zis.copyTo(fos)
+                        }
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        tempZip.delete()
+    }
+
+    private fun startVoskListening() {
+        if (!isRunning || isSpeaking || isListeningCommand) return
+        if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED
+        ) return
+
+        try {
+            voskService?.stop()
+            voskService?.shutdown()
+
+            // Sirf "nova" aur common words par focus rakhega taaki fast aur accurate rahe
+            val rec = Recognizer(voskModel, 16000.0f, "[\"nova\", \"noah\", \"november\", \"[unk]\"]")
+            voskService = SpeechService(rec, 16000.0f)
+            voskService?.startListening(object : VoskListener {
+                override fun onPartialResult(hypothesis: String?) {
+                    checkWakeWord(hypothesis)
+                }
+                override fun onResult(hypothesis: String?) {
+                    checkWakeWord(hypothesis)
+                }
+                override fun onFinalResult(hypothesis: String?) {
+                    checkWakeWord(hypothesis)
+                }
+                override fun onError(e: Exception?) {}
+                override fun onTimeout() {}
+            })
+        } catch (e: Exception) {
+            broadcastLog("Vosk mic error: ${e.message}")
+        }
+    }
+
+    private fun checkWakeWord(jsonStr: String?) {
+        if (jsonStr.isNullOrBlank() || isListeningCommand || isSpeaking) return
+        try {
+            val json = JSONObject(jsonStr)
+            val text = (json.optString("partial") + " " + json.optString("text")).lowercase()
+            if (text.contains("nova") || text.contains("noah")) {
+                onWakeWordDetected()
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun onWakeWordDetected() {
+        if (isListeningCommand) return
+        isListeningCommand = true
+
+        // Vosk ko pause karke ab poora command sunne ke liye SpeechRecognizer chalu karein
+        voskService?.stop()
+        voskService?.shutdown()
+        voskService = null
+
+        broadcastLog("Nova sun raha hai... (ab apni poori command bolein)")
+        startCommandListening()
+    }
+
+    private fun resumeWakeWordListening() {
+        isListeningCommand = false
+        if (isRunning && !isSpeaking) {
+            startVoskListening()
+        }
+    }
+
+    // 2. Wake-word milne ke baad hi poora Hindi/English command sunne ke liye
+    private fun setupCommandRecognizer() {
+        commandRecognizer?.destroy()
+        commandRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        commandRecognizer?.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {}
             override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {
-                isListening = false
-                muteBeep()
-            }
+            override fun onEndOfSpeech() {}
             override fun onPartialResults(partialResults: Bundle?) {}
             override fun onEvent(eventType: Int, params: Bundle?) {}
 
             override fun onError(error: Int) {
-                isListening = false
-                muteBeep()
-                serviceScope.launch {
-                    delay(300L)
-                    unmuteBeep()
-                }
-                // Lamba gap taaki baar-baar restart loop na bane
-                val waitTime = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 3000L else 2200L
-                scheduleRestart(waitTime)
+                broadcastLog("Koi command nahi mili, wapas 'Nova' mode par...")
+                resumeWakeWordListening()
             }
 
             override fun onResults(results: Bundle?) {
-                isListening = false
-                serviceScope.launch {
-                    delay(250L)
-                    unmuteBeep()
-                }
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                 val spokenText = matches?.firstOrNull() ?: ""
                 if (spokenText.isNotBlank()) {
-                    broadcastLog("आप: $spokenText")
-                    handleCommand(spokenText)
+                    val clean = spokenText.replace(Regex("(?i)^nova\\s*|^नोवा\\s*"), "").trim()
+                    broadcastLog("आप: $clean")
+                    handleCommand(clean)
                 } else {
-                    scheduleRestart(1500L)
+                    resumeWakeWordListening()
                 }
             }
         })
     }
 
-    private fun muteBeep() {
-        try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            if (savedNotifVol == -1) {
-                savedNotifVol = am.getStreamVolume(AudioManager.STREAM_NOTIFICATION)
-            }
-            if (savedSystemVol == -1) {
-                savedSystemVol = am.getStreamVolume(AudioManager.STREAM_SYSTEM)
-            }
-            am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, 0, 0)
-            am.setStreamVolume(AudioManager.STREAM_SYSTEM, 0, 0)
-        } catch (_: Exception) {}
-    }
-
-    private fun unmuteBeep() {
-        try {
-            val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
-            if (savedNotifVol >= 0) {
-                am.setStreamVolume(AudioManager.STREAM_NOTIFICATION, savedNotifVol, 0)
-                savedNotifVol = -1
-            }
-            if (savedSystemVol >= 0) {
-                am.setStreamVolume(AudioManager.STREAM_SYSTEM, savedSystemVol, 0)
-                savedSystemVol = -1
-            }
-        } catch (_: Exception) {}
-    }
-
-    private fun scheduleRestart(delayMs: Long) {
-        if (!isRunning || isSpeaking) return
-        serviceScope.launch {
-            delay(delayMs)
-            startListening()
-        }
-    }
-
-    private fun startListening() {
-        if (!isRunning || isSpeaking || isListening) return
-        muteBeep()
+    private fun startCommandListening() {
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
-            // 5 second tak khamoshi par bhi mic baar-baar band nahi hoga
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 5000L)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 3000L)
         }
         try {
-            speechRecognizer?.startListening(intent)
+            commandRecognizer?.startListening(intent)
         } catch (_: Exception) {
-            unmuteBeep()
-            scheduleRestart(2500L)
+            resumeWakeWordListening()
         }
-    }
-    
-    private fun speakAndResume(reply: String) {
-        isSpeaking = true
-        isListening = false
-        speechRecognizer?.cancel()
-        unmuteBeep()
-        val params = Bundle().apply {
-            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "utt_id")
-        }
-        tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, params, "utt_id")
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "STOP_AGENT") {
-            isRunning = false
-            isListening = false
-            unmuteBeep()
-            speechRecognizer?.destroy()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        if (!isRunning) {
-            isRunning = true
-            broadcastLog("VoiceFlow चालू है। 'Nova' बोलकर कमांड दें...")
-            startListening()
-        }
-        return START_STICKY
-    }
-    private fun handleCommand(text: String) {
-        val lower = text.lowercase()
-        if (!lower.contains("nova") && !lower.contains("नोवा")) {
-            scheduleRestart(1200L)
-            return
-        }
-
-        val cleanQuery = text.replace(Regex("(?i)nova|नोवा"), "").trim()
+    private fun handleCommand(cleanQuery: String) {
         if (cleanQuery.isBlank()) {
             speakAndResume("हाँ किशोर बोलिए")
             return
@@ -264,12 +301,39 @@ class VoiceAgentService : Service() {
             speakAndResume(reply)
         }
     }
-    
+
+    private fun speakAndResume(reply: String) {
+        isSpeaking = true
+        val params = Bundle().apply {
+            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "utt_id")
+        }
+        tts?.speak(reply, TextToSpeech.QUEUE_FLUSH, params, "utt_id")
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == "STOP_AGENT") {
+            isRunning = false
+            isListeningCommand = false
+            voskService?.stop()
+            voskService?.shutdown()
+            commandRecognizer?.destroy()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!isRunning) {
+            isRunning = true
+            initVoskWakeWord()
+        }
+        return START_STICKY
+    }
+
     override fun onDestroy() {
         isRunning = false
-        isListening = false
-        unmuteBeep()
-        speechRecognizer?.destroy()
+        voskService?.stop()
+        voskService?.shutdown()
+        voskModel?.close()
+        commandRecognizer?.destroy()
         tts?.shutdown()
         serviceScope.cancel()
         super.onDestroy()
