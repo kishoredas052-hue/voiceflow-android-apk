@@ -14,6 +14,13 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
 
+data class AgentResponse(
+    val voiceReply: String,
+    val action: String = "none",
+    val textToType: String = "",
+    val autoSend: Boolean = false
+)
+
 class AgentBrainRouter(private val context: Context) {
 
     private val renderBaseUrl = "https://personal-voice-agent-backend-1.onrender.com"
@@ -33,9 +40,9 @@ class AgentBrainRouter(private val context: Context) {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
-    suspend fun askAgent(prompt: String): String = withContext(Dispatchers.IO) {
+    suspend fun askAgent(prompt: String): AgentResponse = withContext(Dispatchers.IO) {
         if (!isOnline()) {
-            return@withContext askOfflineModel(prompt)
+            return@withContext AgentResponse(askOfflineModel(prompt))
         }
 
         try {
@@ -55,16 +62,32 @@ class AgentBrainRouter(private val context: Context) {
                 if (resp.isSuccessful && raw.isNotBlank()) {
                     return@withContext try {
                         val json = JSONObject(raw)
-                        json.optString("voice_reply", "Command process ho gaya")
+                        val reply = json.optString("voice_reply", "Command process ho gaya")
+                        val action = json.optString("action", "none")
+                        val params = json.optJSONObject("params") ?: JSONObject()
+
+                        val textToType = params.optString(
+                            "text",
+                            params.optString("message", params.optString("body", ""))
+                        )
+                        val autoSend = action.contains("send", ignoreCase = true) ||
+                            params.optBoolean("auto_send", false)
+
+                        AgentResponse(
+                            voiceReply = reply,
+                            action = action,
+                            textToType = textToType,
+                            autoSend = autoSend
+                        )
                     } catch (_: Exception) {
-                        raw
+                        AgentResponse(raw)
                     }
                 } else {
-                    return@withContext "Server error: HTTP ${resp.code}"
+                    return@withContext AgentResponse("Server error: HTTP ${resp.code}")
                 }
             }
         } catch (e: Exception) {
-            return@withContext "Server connect error: ${e.message}"
+            return@withContext AgentResponse("Server connect error: ${e.message}")
         }
     }
 
