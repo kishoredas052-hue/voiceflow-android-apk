@@ -38,43 +38,34 @@ class AgentBrainRouter(private val context: Context) {
             return@withContext askOfflineModel(prompt)
         }
 
-        val endpoints = listOf("/ask", "/chat", "/query", "/process", "/api/chat", "")
-        val payload = JSONObject().apply {
-            put("query", prompt)
-            put("message", prompt)
-            put("prompt", prompt)
-            put("text", prompt)
-            put("user", "Kishore")
-        }.toString()
+        try {
+            val payload = JSONObject().apply {
+                put("command", prompt)
+                put("user", "Kishore")
+            }.toString()
 
-        val body = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
+            val body = payload.toRequestBody("application/json; charset=utf-8".toMediaType())
+            val request = Request.Builder()
+                .url("$renderBaseUrl/execute")
+                .post(body)
+                .build()
 
-        for (path in endpoints) {
-            try {
-                val request = Request.Builder()
-                    .url("$renderBaseUrl$path")
-                    .post(body)
-                    .build()
-
-                httpClient.newCall(request).execute().use { resp ->
-                    val raw = resp.body?.string() ?: ""
-                    if (resp.isSuccessful && raw.isNotBlank()) {
-                        return@withContext try {
-                            val json = JSONObject(raw)
-                            json.optString(
-                                "voice_reply",
-                                json.optString("reply", json.optString("response", json.optString("answer", raw)))
-                            )
-                        } catch (_: Exception) {
-                            raw
-                        }
+            httpClient.newCall(request).execute().use { resp ->
+                val raw = resp.body?.string() ?: ""
+                if (resp.isSuccessful && raw.isNotBlank()) {
+                    return@withContext try {
+                        val json = JSONObject(raw)
+                        json.optString("voice_reply", "Command process ho gaya")
+                    } catch (_: Exception) {
+                        raw
                     }
+                } else {
+                    return@withContext "Server error: HTTP ${resp.code}"
                 }
-            } catch (e: Exception) {
-                return@withContext "Server connect error: ${e.message}"
             }
+        } catch (e: Exception) {
+            return@withContext "Server connect error: ${e.message}"
         }
-        return@withContext "Render server par koi matching endpoint nahi mila (404). Apne backend repo ka main.py check karein."
     }
 
     private fun askOfflineModel(prompt: String): String {
