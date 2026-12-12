@@ -17,7 +17,8 @@ import java.util.concurrent.TimeUnit
 class AgentBrainRouter(private val context: Context) {
 
     // Apne Render backend ka live URL yahan rakhein
-    private val renderBaseUrl = "https://voiceflow-backend.onrender.com"
+    private val renderBaseUrl = "https://personal-voice-agent-backend-1.onrender.com"
+    
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(45, TimeUnit.SECONDS)
